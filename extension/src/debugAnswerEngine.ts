@@ -48,16 +48,27 @@ export function debugAnswerEngineFooter(
 export function debugLegacyAnswerEngineFooter(reply: SearchResult): string {
   const names: Record<string, string> = {
     exact: 'Exact Source Lookup', literal: 'File Lookup', keyword: 'Keyword Search',
-    semantic: 'Semantic Search', graph: 'Graph Query',
+    semantic: 'Semantic Search', graph: 'Graph Query', 'exact-import': 'Exact Import Scan',
   };
   const methods = new Set(reply.results.flatMap(result => result.retrievalMethods ?? []));
-  const labels = ['exact', 'literal', 'keyword', 'semantic', 'graph']
+  const labels = ['exact', 'literal', 'keyword', 'semantic', 'graph', 'exact-import']
     .filter(method => methods.has(method)).map(method => names[method]);
+  if (reply.answerMode === 'verified-source-imports' && !methods.has('exact-import')) labels.push('Exact Import Scan');
   if (reply.answerMode === 'static') labels.push('Static Response');
   else if (reply.answerMode === 'local-llm') labels.push('Local LLM');
   else if (reply.answerMode === 'evidence' && reply.results.length) labels.push('Evidence Summary');
   return '<footer class="debug-answer-engine" aria-label="Developer answer engine attribution">Answer by: '
-    + (labels.length ? labels.join(' + ') : 'Unknown') + '</footer>';
+    + (labels.length ? labels.join(' + ') : 'Unknown') + timingDetails(reply) + '</footer>';
+}
+
+function timingDetails(reply: SearchResult): string {
+  const info = reply.diagnostics;
+  if (!info) return '';
+  const escape = (value: string) => value.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+  const stages = Object.entries(info.timingsMs ?? {}).filter(([, ms]) => Number.isFinite(ms) && ms >= 0)
+    .map(([name, ms]) => escape(name) + ': ' + (ms / 1000).toFixed(3) + 's').join(' · ');
+  return '<br>Model: ' + escape(info.model || 'none') + ' · Route: ' + escape(info.route)
+    + ' · Cache: ' + escape(info.cache) + '<br>' + stages;
 }
 
 export function debugStaticAnswerEngineFooter(): string {

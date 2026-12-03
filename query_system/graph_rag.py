@@ -53,11 +53,13 @@ class _Gate(ValueError):
 
 
 class GraphRagGenerator:
-    def __init__(self, executor, answers, *, client=None):
+    def __init__(self, executor, answers, *, client=None, memory_context="", preferences=""):
         self.executor = executor
         self.verifier = EvidenceAggregator.from_executor(executor)
         self.safety = PresentationSafety(answers)
         self.client = client or LocalOllama(answers)
+        self.memory_context = memory_context[:600]
+        self.preferences = preferences[:300]
 
     def _check_package(self, package):
         if not self.executor._active or not self.executor.store.matches(self.executor.context.snapshot_id):
@@ -213,6 +215,7 @@ class GraphRagGenerator:
             coverage_limits = list(dict.fromkeys(limit for item in package.requirements
                 if item.requirement_id in selected_requirements for limit in item.limitations))
             payload = self.safety.tree({"task": request.explanation_type, "question": request.query.question,
+                "prior_topics_not_evidence": self.memory_context,
                 "requirements": [{"order": item.order, "intent": item.intent, "depends_on": item.depends_on,
                                   "interpretation": item.interpretation, "support_ids": request.bindings[item.order],
                                   "targets": [{"name": entity.name, "kind": entity.kind, "path": entity.file_path} for entity in targets[item.order]]} for item in request.normalized.requirements],
@@ -223,7 +226,9 @@ class GraphRagGenerator:
                               "limitation_indices": [coverage_limits.index(limit) for limit in item.limitations]}
                              for item in package.requirements if item.requirement_id in selected_requirements],
                 "context_truncated": bool(omissions), "omitted_count": len(omissions)})
-            return [{"role": "system", "content": SYSTEM + " " + TASK_GUIDANCE[request.explanation_type]}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)}]
+            return [{"role": "system", "content": SYSTEM + " " + TASK_GUIDANCE[request.explanation_type] +
+                     (" Personal response style: " + self.safety.text(self.preferences) if self.preferences else "")},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)}]
         # Byte admission is conservative, not a claim of exact token counting.
         ceiling = min(budget.max_context_bytes, budget.num_ctx - budget.num_predict - 512)
         # Reserve space for final coverage-gap annotations after selection.

@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -43,7 +43,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const hybrid = new HybridChatSession(server, message => panel ? panel.webview.postMessage(message) : Promise.resolve(false));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
     if (event.affectsConfiguration('codemind.hybridEnabled') && !hybridEnabled()) {
-      hybrid.clear(); void panel?.webview.postMessage({ type: 'hybridRollback' });
+      clearChat(); void panel?.webview.postMessage({ type: 'hybridRollback' });
     }
   }));
   let selectionVersion = 0;
@@ -52,6 +52,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   let refreshTimer: NodeJS.Timeout | undefined;
   let gitStateTimer: NodeJS.Timeout | undefined;
   let selectedRepository: { id: string; rootPath: string } | undefined;
+  let legacyMemory: { repoId: string; id: string } | undefined;
+  let chatEpoch = 0;
+  let answerController: AbortController | undefined;
+  function clearChat(): void {
+    chatEpoch++;
+    answerController?.abort();
+    answerController = undefined;
+    const sessions = [legacyMemory, hybrid.session()].filter((item): item is { repoId: string; id: string } => Boolean(item));
+    legacyMemory = undefined;
+    hybrid.clear();
+    for (const session of sessions) void server?.closeChat(session.repoId, session.id).catch(() => undefined);
+  }
   let docsSyncRunning = false;
   let lastGitState: string | undefined;
   let lastSynchronizationStatus: string | undefined;
@@ -72,7 +84,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       return { ...item, key, canIgnore: Boolean(result.queryHash) };
     });
     const debug = answer && vscode.workspace.getConfiguration('codemind').get<boolean>('debug.showAnswerEngine', false);
-    await panel.webview.postMessage({ type: 'results', title, results, warning: result.warning, answer: result.answer,
+    const contextNote = result.contextStatus === 'used' ? 'Used previous chat context.' :
+      result.contextStatus === 'stale' ? 'Previous chat context is stale; current sources were used.' :
+      result.contextStatus === 'ambiguous' ? 'Previous chat context was ambiguous.' : '';
+    await panel.webview.postMessage({ type: 'results', title, results, warning: [result.warning, contextNote].filter(Boolean).join(' '), answer: result.answer,
       ...(debug ? { debugFooter: debugLegacyAnswerEngineFooter(result) } : {}) });
   }
 
@@ -128,7 +143,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   }
 
   function stopWatching(): void {
-    hybrid.clear();
     void panel?.webview.postMessage({ type: 'hybridRollback' });
     repositoryWatcher?.close();
     repositoryWatcher = undefined;
@@ -174,6 +188,44 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     if (!selectedRepository || !server) { void vscode.window.showInformationMessage('Select a repository in CodeMind first.'); return; }
     await server.clearRepositoryCache(selectedRepository.id);
     void vscode.window.showInformationMessage('CodeMind query cache cleared. Published knowledge is retained.');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('codemind.manageMemory', async () => {
+    if (!selectedRepository || !server || !vscode.workspace.isTrusted) return;
+    const selected = selectedRepository;
+    const data = await server.memoryOverview(selected.id);
+    const entries = [
+      ...data.facts.map(row => ({ label: `${row.current ? 'Fact' : 'Stale fact'}: ${row.text}`, description: row.path, memoryKind: 'facts' as const, id: row.id })),
+    ];
+    const choice = await vscode.window.showQuickPick([{ label: 'Add fact from active file', description: 'Store a source-linked note', memoryKind: 'add' as const, id: '' }, { label: 'Clear all repository memory', description: 'Remove stored facts and historical memory', memoryKind: 'all' as const, id: '' }, ...entries], { placeHolder: 'Manage repository memory' });
+    if (!choice || selectedRepository !== selected) return;
+    if (choice.memoryKind === 'add') {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.uri.scheme !== 'file' || editor.document.isDirty || !isInside(selected.rootPath, editor.document.uri.fsPath)) {
+        void vscode.window.showWarningMessage('Open a saved file in the selected repository first.'); return;
+      }
+      const value = await vscode.window.showInputBox({ prompt: 'Fact about this file (verified against its current content)', validateInput: text => text.length > 500 ? 'Use at most 500 characters.' : undefined });
+      if (!value?.trim()) return;
+      const source = fs.readFileSync(editor.document.uri.fsPath);
+      await server.addMemoryFact(selected.id, value, path.relative(selected.rootPath, editor.document.uri.fsPath).split(path.sep).join('/'), createHash('sha256').update(source).digest('hex'));
+    }
+    else if (choice.memoryKind === 'all') {
+      const confirmed = await vscode.window.showWarningMessage('Delete all CodeMind memory for this repository?', { modal: true }, 'Delete memory');
+      if (confirmed !== 'Delete memory') return;
+      await server.clearMemory(selected.id);
+    }
+    else await server.deleteMemory(selected.id, choice.memoryKind, choice.id);
+    clearChat();
+    void vscode.window.showInformationMessage('CodeMind memory removed.');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('codemind.managePreferences', async () => {
+    if (!server) return;
+    const rows = (await server.preferences()).preferences;
+    const choice = await vscode.window.showQuickPick([{ label: 'Add preference', id: 0 }, ...rows.map(row => ({ label: row.text, id: row.id }))], { placeHolder: 'Add a preference or select one to delete' });
+    if (!choice) return;
+    if (choice.id === 0) {
+      const value = await vscode.window.showInputBox({ prompt: 'Personal response preference', validateInput: text => text.length > 300 ? 'Use at most 300 characters.' : undefined });
+      if (value?.trim()) await server.addPreference(value);
+    } else await server.deletePreference(choice.id);
   }));
   context.subscriptions.push(vscode.commands.registerCommand('codemind.rebuildIndex', async () => {
     const selected = selectedRepository;
@@ -335,6 +387,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }))?.[0]?.fsPath;
     if (rootPath && panel) {
       if (isDifferentRepository(selectedRepository?.rootPath, rootPath)) {
+        clearChat();
         await panel.webview.postMessage({ type: 'newChat' });
       }
       await registerFolder(rootPath, panel);
@@ -343,9 +396,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(vscode.commands.registerCommand('codemind.selectRepository', selectRepository));
   async function runSearch(reuse: boolean, suppliedQuery?: string, answer = false): Promise<void> {
+    const requestEpoch = chatEpoch;
+    const controller = new AbortController();
+    if (answer && !reuse) { answerController?.abort(); answerController = controller; }
+    const isCurrent = () => !controller.signal.aborted && requestEpoch === chatEpoch && Boolean(panel);
     try {
       if (!panel) await vscode.commands.executeCommand('codemind.openChat');
-      const selected = selectedRepository;
+      let selected = selectedRepository;
       if (!selected || !vscode.workspace.isTrusted) {
         const text = 'Select a trusted repository and wait for indexing to finish before searching.';
         if (panel) await panel.webview.postMessage({ type: 'error', text });
@@ -359,12 +416,31 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await hybrid.ask(selected, query, () => selectedRepository === selected && Boolean(panel));
         return;
       }
-      const result = reuse ? await server!.reuse(selected.id, { query }) : answer ? await server!.ask(selected.id, query) : await server!.search(selected.id, query);
-      if (selectedRepository === selected) await showResults(result, reuse ? 'Reuse suggestions' : 'Code search', answer);
+      let result;
+      try {
+        result = reuse ? await server!.reuse(selected.id, { query }) : answer ? await server!.askStream(selected.id, query,
+          legacyMemory?.repoId === selected.id ? legacyMemory.id : undefined,
+          event => { if (isCurrent() && selectedRepository === selected) void panel?.webview.postMessage({ type: 'answerProgress', event }); },
+          controller.signal) : await server!.search(selected.id, query);
+      } catch (error) {
+        if (!answer || reuse || !panel || !/Repository is not registered\./.test(error instanceof Error ? error.message : '')) throw error;
+        // The engine can restart while this VS Code window stays open. Its
+        // process-local registry and chat sessions must be re-established.
+        await registerFolder(selected.rootPath, panel);
+        const recovered = selectedRepository;
+        if (!recovered || !panel || requestEpoch !== chatEpoch) throw error;
+        selected = recovered;
+        legacyMemory = undefined;
+        result = await server!.askStream(selected.id, query, undefined,
+          event => { if (isCurrent() && selectedRepository === selected) void panel?.webview.postMessage({ type: 'answerProgress', event }); }, controller.signal);
+      }
+      if (answer && result.sessionId && selectedRepository === selected && requestEpoch === chatEpoch) legacyMemory = { repoId: selected.id, id: result.sessionId };
+      if (selectedRepository === selected && isCurrent()) await showResults(result, reuse ? 'Reuse suggestions' : 'Code search', answer);
     } catch (error) {
-      if (panel) await panel.webview.postMessage({ type: 'error', text: error instanceof Error ? error.message : 'Search failed.' });
+      if (isCurrent()) await panel?.webview.postMessage({ type: 'error', text: error instanceof Error ? error.message : 'Search failed.' });
     } finally {
-      if (panel) await panel.webview.postMessage({ type: 'requestDone' });
+      if (isCurrent()) await panel?.webview.postMessage({ type: 'requestDone' });
+      if (answerController === controller) answerController = undefined;
     }
   }
   context.subscriptions.push(vscode.commands.registerCommand('codemind.searchCode', () => runSearch(false)));
@@ -428,11 +504,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       vscode.ViewColumn.Beside,
       { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] },
     );
-    panel.onDidDispose(() => { panel = undefined; selectionVersion++; stopWatching(); });
+    void server?.warmChat().catch(() => undefined);
+    panel.onDidDispose(() => { panel = undefined; selectionVersion++; clearChat(); stopWatching(); });
     panel.webview.onDidReceiveMessage(async (message: unknown) => {
       if (!panel || !server) return;
       const action = message as { type?: string; key?: string; action?: string; text?: string } | null;
       if (await hybrid.handle(message, selectedRepository)) return;
+      if (action?.type === 'newChat') {
+        clearChat();
+        await panel.webview.postMessage({ type: 'newChat' });
+        return;
+      }
       if (action?.type === 'search' || action?.type === 'reuse' || action?.type === 'ask') {
         if (typeof action.text === 'string' && action.text.length <= 2000) await runSearch(action.type === 'reuse', action.text, action.type === 'ask');
         return;
@@ -704,12 +786,14 @@ export function chatHtml(): string {
     <div class="repository">
       <span id="repository-status">No repository selected</span>
       <button id="select-repository" type="button">Change</button>
+      <button id="new-chat" type="button">New Chat</button>
     </div>
     <div id="docs-status" class="docs-status">Docs not generated</div>
     <div class="search-tools"><button id="search-code" type="button">Search Code</button><button id="check-reuse" type="button">Check Reuse</button><button id="open-docs" type="button">Docs</button><button id="sync-docs" type="button">Sync Docs</button></div>
   </div>
   
   <div id="messages" role="log" aria-live="polite"></div>
+  <div id="answer-progress" class="docs-status" role="status" aria-live="polite"></div>
   
   <form id="chat-form">
     <input id="message-input" aria-label="Message" placeholder="Send a message..." maxlength="2000" autocomplete="off">
@@ -719,6 +803,7 @@ export function chatHtml(): string {
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     const messages = document.getElementById('messages');
+    document.getElementById('new-chat').addEventListener('click', () => vscode.postMessage({ type: 'newChat' }));
     const form = document.getElementById('chat-form');
     const input = document.getElementById('message-input');
     const button = document.getElementById('send-button');
@@ -850,6 +935,18 @@ export function chatHtml(): string {
 
     window.addEventListener('message', event => {
       const message = event.data;
+      if (message.type === 'answerProgress') {
+        const status = document.getElementById('answer-progress');
+        if (message.event.type === 'verified_evidence') {
+          status.textContent = message.event.sources.length ? 'Checked sources: ' + message.event.sources.map(s => s.path + ':' + s.startLine + '-' + s.endLine).join(', ') : 'No current matching sources found.';
+        } else if (message.event.stage === 'retrieving' || !status.textContent.startsWith('Checked sources:')) {
+          status.textContent = message.event.stage === 'retrieving' ? 'Checking repository sources…' : 'Preparing the answer…';
+        } else {
+          status.textContent += ' — Preparing the answer…';
+        }
+        return;
+      }
+      if (['newChat', 'results', 'error', 'requestDone'].includes(message.type)) document.getElementById('answer-progress').textContent = '';
       if (message.type === 'newChat') {
         messages.replaceChildren();
         input.value = '';

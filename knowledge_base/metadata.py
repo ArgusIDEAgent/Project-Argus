@@ -113,6 +113,9 @@ def ensure_schema(db: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS chunks_file ON code_chunks(repository_id,file_id);
         CREATE INDEX IF NOT EXISTS occurrences_symbol ON symbol_occurrences(repository_id,symbol_id);
+        CREATE INDEX IF NOT EXISTS relationships_source ON relationships(repository_id,source_id);
+        CREATE INDEX IF NOT EXISTS relationships_target ON relationships(repository_id,target_id);
+        CREATE INDEX IF NOT EXISTS relationships_span ON relationships(repository_id,file_id,start_byte,end_byte,resolution);
         CREATE TABLE IF NOT EXISTS index_errors (
             id INTEGER PRIMARY KEY, repository_id TEXT NOT NULL, snapshot_id TEXT NOT NULL,
             relative_path TEXT, stage TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT,

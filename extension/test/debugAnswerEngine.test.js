@@ -67,9 +67,25 @@ test('legacy deterministic fallback and absent execution metadata do not claim a
   assert.match(debugLegacyAnswerEngineFooter({ results: [{}] }), /Answer by: Unknown/);
 });
 
+test('exact import scan is attributed even when no files match', () => {
+  assert.match(debugLegacyAnswerEngineFooter({ answerMode: 'verified-source-imports', results: [{ retrievalMethods: ['exact-import'] }] }),
+    /Answer by: Exact Import Scan/);
+  assert.match(debugLegacyAnswerEngineFooter({ answerMode: 'verified-source-imports', results: [] }),
+    /Answer by: Exact Import Scan/);
+});
+
 test('static responses are attributed without claiming retrieval or generation', () => {
   assert.match(debugLegacyAnswerEngineFooter({ answerMode: 'static', results: [] }), /Answer by: Static Response/);
   const footer = debugStaticAnswerEngineFooter();
   assert.match(footer, /Answer by: Static Response/);
   assert.doesNotMatch(footer, /Graph|Semantic|Rule-Based|LLM/);
+});
+
+test('timings and measured route are developer-only escaped display data', () => {
+  const value = debugLegacyAnswerEngineFooter({ results: [], diagnostics: {
+    model: '<model>', route: 'strong', cache: 'hit', timingsMs: { total: 125, bad: NaN }, modelMetrics: {} } });
+  assert.match(value, /&lt;model&gt;/);
+  assert.match(value, /Cache: hit/);
+  assert.match(value, /total: 0.125s/);
+  assert.doesNotMatch(value, /NaN|<model>/);
 });

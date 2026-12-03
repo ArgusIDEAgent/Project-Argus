@@ -55,6 +55,12 @@ async function run() {
     assert.deepEqual(await metrics(options), beforeStatic);
     const staticLegacy = await server.ask(options.repo, 'thanks');
     assert.equal(staticLegacy.answerMode, 'static'); assert.equal(staticLegacy.results.length, 0);
+    const progress = [];
+    const streamedStatic = await server.askStream(options.repo, 'thanks', undefined, event => progress.push(event));
+    assert.equal(streamedStatic.answer, staticLegacy.answer);
+    assert.equal(streamedStatic.answerMode, 'static');
+    assert.equal(progress[0].type, 'stage');
+    assert.equal(streamedStatic.diagnostics.route, 'deterministic');
     const afterStatic = await metrics(options);
     assert.equal(afterStatic.retrieval, 0); assert.equal(afterStatic.legacy, 0); assert.equal(afterStatic.model, 0);
     assert.equal((await server.ask(options.repo, 'login')).answer, 'Legacy fixture answer');

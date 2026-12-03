@@ -38,9 +38,14 @@ export class HybridChatSession {
   private answers = new Map<string, Answer>();
   private epoch = 0;
   private previous?: { repoId: string; rootPath: string; token: string };
+  private memory?: { repoId: string; rootPath: string; id: string };
   constructor(private server: ServerManager, private send: (message: unknown) => Thenable<boolean>) {}
 
-  clear(): void { this.epoch++; this.answers.clear(); this.previous = undefined; }
+  session(): { repoId: string; id: string } | undefined {
+    return this.memory ? { repoId: this.memory.repoId, id: this.memory.id } : undefined;
+  }
+
+  clear(): void { this.epoch++; this.answers.clear(); this.previous = undefined; this.memory = undefined; }
 
   private async show(key: string, answer: Answer): Promise<void> {
     answer.sources.clear(); answer.copies.clear();
@@ -72,13 +77,14 @@ export class HybridChatSession {
       && /\b(?:it|its|their|them|that|this)\b/i.test(question) ? this.previous.token : undefined;
     let response;
     try {
-      response = await this.server.hybridQuery({ repository_id: selected.id, question, depth, ...editorQueryContext(selected.rootPath, question) }, settings.get('hybridAllowGeneration', true), previous);
+      response = await this.server.hybridQuery({ repository_id: selected.id, question, depth, ...editorQueryContext(selected.rootPath, question) }, settings.get('hybridAllowGeneration', true), previous, this.memory?.repoId === selected.id && this.memory.rootPath === selected.rootPath ? this.memory.id : undefined);
     } catch (error) {
       if (!valid()) return;
       if (previous) this.previous = undefined; // Expired/restarted authority must not trap future retries.
       throw error;
     }
     if (!valid()) return;
+    if (response.session_id) this.memory = { repoId: selected.id, rootPath: selected.rootPath, id: response.session_id };
     if (response.schema_version === 'hybrid-v1' && response.static_response) {
       const debug = vscode.workspace.getConfiguration('codemind').get<boolean>('debug.showAnswerEngine', false);
       await this.send({ type: 'reply', text: response.static_response.text,
@@ -98,6 +104,11 @@ export class HybridChatSession {
       await this.send({ type: 'hybridExpired', key: old });
     }
     await this.show(key, answer);
+    if (response.context_status === 'used' || response.context_status === 'stale' || response.context_status === 'ambiguous') {
+      await this.send({ type: 'reply', text: response.context_status === 'used' ? 'Used previous chat context.' :
+        response.context_status === 'stale' ? 'Previous chat context is stale; current sources were used.' :
+        'Previous chat context was ambiguous.' });
+    }
   }
 
   async handle(message: unknown, selected: { id: string; rootPath: string } | undefined): Promise<boolean> {

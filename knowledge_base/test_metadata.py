@@ -42,6 +42,22 @@ class MetadataTests(unittest.TestCase):
                 relative_path(bad)
         self.assertNotEqual(chunk_id(self.repo,'src/auth.ts',0),chunk_id('b'*24,'src/auth.ts',0))
 
+    def test_graph_republication_lookups_use_indexes_after_migration(self):
+        scan_repository(self.root, data_dir=self.data)
+        db = self.connection()
+        # Existing databases receive the indexes through the normal schema path.
+        for name in ('relationships_source', 'relationships_target', 'relationships_span'):
+            db.execute('DROP INDEX IF EXISTS ' + name)
+        ensure_schema(db)
+        for name, predicate, values in (
+            ('relationships_source', 'repository_id=? AND source_id=?', (self.repo, 'source')),
+            ('relationships_target', 'repository_id=? AND target_id=?', (self.repo, 'target')),
+            ('relationships_span', 'repository_id=? AND file_id=? AND start_byte=? AND end_byte=? AND resolution=?',
+             (self.repo, 'file', 1, 2, 'resolved')),
+        ):
+            plan = db.execute('EXPLAIN QUERY PLAN SELECT target_id FROM relationships WHERE ' + predicate, values).fetchall()
+            self.assertTrue(any(name in row[3] and 'SEARCH' in row[3] for row in plan), plan)
+
     def test_symbols_occurrences_and_graph_are_traceable(self):
         result = build_graph(self.root,data_dir=self.data)
         db = self.connection()

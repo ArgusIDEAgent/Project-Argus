@@ -1,6 +1,7 @@
 """Negative API surface and process-local job/session lifecycle, no live models."""
 from pathlib import Path
 import os
+import hashlib
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -83,6 +84,90 @@ class RuntimeApiTests(unittest.TestCase):
             search.assert_called_once()
             model.assert_called_once()
             self.assertEqual(search.call_args.args[0].query, question)
+
+    def test_chat_followup_uses_verified_target_and_new_chat_closes_it(self):
+        source = self.root / 'auth.py'
+        source.write_text('def login(): pass\n')
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        evidence = {'name': 'login', 'path': 'auth.py', 'sourceHash': digest}
+        retrieval = {'mode': 'test', 'results': [evidence], 'warning': None}
+        answer = {**retrieval, 'citations': [evidence], 'answer': 'login is in auth.py',
+                  'answerMode': 'evidence', 'status': 'found'}
+        with patch.object(api, 'search_code', return_value=retrieval) as search, \
+                patch.object(api, 'answer_question', return_value=answer):
+            first = self.http.post('/ask', json={'repoId': self.repo, 'query': 'Where is login?'}, headers=self.headers).json()
+            session = first['sessionId']
+            second = self.http.post('/ask', json={'repoId': self.repo, 'query': 'Why does it fail?', 'sessionId': session}, headers=self.headers).json()
+            self.assertEqual(second['contextStatus'], 'used')
+            self.assertEqual(search.call_args.args[0].query, 'Why does `login` fail? in auth.py')
+            self.assertEqual(self.http.delete(f'/repos/{self.repo}/chat/{session}', headers=self.headers).status_code, 200)
+            third = self.http.post('/ask', json={'repoId': self.repo, 'query': 'Why does it fail?', 'sessionId': session}, headers=self.headers).json()
+            self.assertNotEqual(third['sessionId'], session)
+            self.assertEqual(third['contextStatus'], 'not_needed')
+
+    def test_python_call_followup_uses_current_definition_when_graph_has_no_edges(self):
+        source = self.root / 'handler.py'
+        source.write_text('def handle(value):\n    if value:\n        raise ValueError("bad")\n    fallback()\n    return hidden()\n')
+        item = {'name': 'handle', 'path': 'handler.py', 'sourceHash': hashlib.sha256(source.read_bytes()).hexdigest(),
+                'startLine': 1, 'endLine': 4, 'reason': 'Exact source definition'}
+        definition = {'mode': 'exact', 'intent': 'definition', 'status': 'found', 'results': [item], 'warning': None}
+        graph = {'mode': 'graph', 'intent': 'callees', 'status': 'not_found', 'results': [],
+                 'warning': 'Verified structural resolution is unavailable for this symbol/language.'}
+        with patch.object(api, 'search_code', side_effect=[definition, graph, definition, definition]) as search, \
+                patch.dict(os.environ, {'CODEMIND_LOCAL_MODEL': ''}):
+            first = self.http.post('/ask', json={'repoId': self.repo, 'query': 'Where is handle defined?'}, headers=self.headers).json()
+            second = self.http.post('/ask', json={'repoId': self.repo, 'query': 'What does it call?',
+                                                  'sessionId': first['sessionId']}, headers=self.headers).json()
+            third = self.http.post('/ask', json={'repoId': self.repo, 'query': 'Why might it fail?',
+                                                 'sessionId': first['sessionId']}, headers=self.headers).json()
+        self.assertEqual(search.call_count, 4)
+        self.assertEqual(second['contextStatus'], 'used')
+        self.assertEqual(second['answerMode'], 'verified-source-calls')
+        self.assertIn('`ValueError()`', second['answer'])
+        self.assertIn('`fallback()`', second['answer'])
+        self.assertNotIn('`hidden()`', second['answer'])
+        self.assertEqual(second['citations'][0]['path'], 'handler.py')
+        self.assertEqual(third['contextStatus'], 'used')
+        self.assertEqual(third['answerMode'], 'verified-source-failures')
+        self.assertIn('`if value`', third['answer'])
+        self.assertIn('raise ValueError', third['answer'])
+        self.assertNotIn('hidden', third['answer'])
+
+    def test_exact_import_file_question_cites_all_current_import_lines(self):
+        (self.root / 'a.py').write_text('import argparse\n')
+        (self.root / 'b.py').write_text('import os\nimport argparse as parser\n')
+        (self.root / 'quoted.py').write_text('text = "import argparse"\n')
+        (self.root / 'from_import.py').write_text('from argparse import ArgumentParser\n')
+        with patch('answers.urlopen', side_effect=AssertionError('Exact import listing must not use a model')):
+            result = api.answer_question(self.root, 'in whcih which files do we have import argparse line',
+                                         {'mode': 'semantic', 'results': [], 'warning': None})
+        self.assertEqual(result['answerMode'], 'verified-source-imports')
+        self.assertEqual([(row['path'], row['startLine']) for row in result['results']],
+                         [('a.py', 1), ('b.py', 2)])
+        self.assertEqual(len(result['citations']), 2)
+
+    def test_python_file_overview_uses_current_docstring_without_model(self):
+        source = self.root / 'module.py'
+        source.write_text('"""Builds a saved graph from source files."""\n\ndef build_graph():\n    pass\n\ndef _helper():\n    pass\n')
+        item = {'name': 'module.py', 'path': 'module.py', 'sourceHash': hashlib.sha256(source.read_bytes()).hexdigest(),
+                'startLine': 1, 'endLine': 7, 'reason': 'Requested file: module.py'}
+        with patch('answers.urlopen', side_effect=AssertionError('Module outline must not use a model')):
+            result = api.answer_question(self.root, 'what does module.py do',
+                                         {'mode': 'literal', 'results': [item], 'warning': None})
+        self.assertEqual(result['answerMode'], 'verified-module-outline')
+        self.assertIn('Builds a saved graph', result['answer'])
+        self.assertIn('`build_graph`', result['answer'])
+        self.assertNotIn('`_helper`', result['answer'])
+        self.assertEqual(result['citations'][0]['path'], 'module.py')
+
+    def test_ask_repairs_missing_space_before_python_file_search(self):
+        retrieval = {'mode': 'test', 'results': [], 'warning': None}
+        with patch.object(api, 'search_code', return_value=retrieval) as search, \
+                patch.object(api, 'answer_question', return_value={**retrieval, 'answer': 'none', 'status': 'not_found'}):
+            response = self.http.post('/ask', json={'repoId': self.repo, 'query': 'what doesgraph.py do'},
+                                      headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(search.call_args.args[0].query, 'what does graph.py do')
 
     def test_hybrid_invalid_depth_budgets_unknown_options_and_extra_fields(self):
         valid = {"query": {"repository_id": self.repo, "question": "Who calls login?"}}

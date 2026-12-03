@@ -35,6 +35,8 @@
         "title": "CodeMind: Show Repository Storage"
       },
       { "command": "codemind.clearCache", "title": "CodeMind: Clear Query Cache" },
+      { "command": "codemind.manageMemory", "title": "CodeMind: Manage Repository Memory" },
+      { "command": "codemind.managePreferences", "title": "CodeMind: Manage Personal Preferences" },
       { "command": "codemind.rebuildIndex", "title": "CodeMind: Rebuild Repository Index" },
       {
         "command": "codemind.previewResponse",

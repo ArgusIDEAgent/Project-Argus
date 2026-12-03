@@ -20,6 +20,7 @@ class HybridLimits(ContractModel):
 
 class HybridQueryRequest(ContractModel):
     query: QueryRequest
+    session_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     previous_answer_token: str | None = Field(default=None, pattern=r"^[a-f0-9]{48}$")
     allow_generation: bool = True
     limits: HybridLimits = Field(default_factory=HybridLimits)
@@ -65,6 +66,9 @@ class HybridResponse(ContractModel):
     presentation: PresentationResult | None
     static_response: ConversationalReply | None = None
     navigation_token: str | None = None
+    session_id: str | None = None
+    context_status: Literal["used", "not_needed", "stale", "ambiguous", "truncated", "unavailable"] = "not_needed"
+    memory_status: str | None = None
     error: EngineError | None = None
     operations: list[OperationDiagnostic] = Field(default_factory=list)
     generations: list[GenerationDiagnostic] = Field(default_factory=list)

@@ -189,7 +189,7 @@ def compose_presentation(run, depth):
     return PresentationResult.model_validate(view.model_dump(), strict=True)
 
 
-async def run_hybrid(store, request: HybridQueryRequest, channels, answers, *, client=None, engine_factory=None, conversation=None):
+async def run_hybrid(store, request: HybridQueryRequest, channels, answers, *, client=None, engine_factory=None, conversation=None, memory_context="", preferences=""):
     request = HybridQueryRequest.model_validate(request.model_dump(), strict=True)
     start = perf_counter(); deadline = monotonic() + request.limits.deadline_ms / 1000
     timing = PipelineTiming()
@@ -245,7 +245,7 @@ async def run_hybrid(store, request: HybridQueryRequest, channels, answers, *, c
                 if not ready:
                     continue
                 generation_request = _generation_request(request, original, ready, run.package, run.bindings, remaining)
-                result = GraphRagGenerator(executor, answers, client=client).generate(generation_request, run.package)
+                result = GraphRagGenerator(executor, answers, client=client, memory_context=memory_context, preferences=preferences).generate(generation_request, run.package)
                 calls += result.model_calls
                 run.generations.append((ready, result))
                 timing.llm_preparation_ms += result.preparation_ms

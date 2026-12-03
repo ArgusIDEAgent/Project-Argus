@@ -11,6 +11,7 @@ export type HybridQueryInput = { repository_id: string; question: string; depth:
   selection?: { start: { line: number; column: number }; end: { line: number; column: number } } };
 export type HybridReply = { schema_version: 'hybrid-v1'; status: string; presentation: ResponsePresentation | null;
   navigation_token: string | null; snapshot_id: string | null; error: { message: string } | null;
+  session_id?: string | null; memory_status?: string | null; context_status?: string;
   static_response?: { category: string; text: string } | null;
   operations?: { operation_id: string; engine: string; status: string; finding_ids?: string[] }[];
   generations?: { original_orders: number[]; model_status: string; fallback_status: string;
@@ -26,7 +27,9 @@ export type CodeResult = { entityId: string; path: string; name: string; startLi
   reason: string; classification?: string; confidence?: number; revision: string; sourceHash: string;
   callers: { name: string }[]; tests: { name: string }[]; docSectionId?: string; docKind?: string;
   retrievalMethods?: string[] };
-export type SearchResult = { results: CodeResult[]; mode: string; warning: string | null; queryHash?: string; answer?: string; answerMode?: string };
+export type AnswerProgress = { type: 'stage'; stage: string } | { type: 'verified_evidence'; sources: { path: string; startLine: number; endLine: number }[] };
+export type SearchResult = { results: CodeResult[]; mode: string; warning: string | null; queryHash?: string; answer?: string; answerMode?: string; sessionId?: string; memoryStatus?: string; contextStatus?: string;
+  diagnostics?: { requestId: string; model: string | null; route: string; cache: string; timingsMs: Record<string, number>; modelMetrics: Record<string, number | string> } };
 export type DocsStatus = { sectionCount: number; currentCount: number; staleCount: number; affectedCount: number; generatedCount: number };
 export type DocEvidence = { entityId: string; type: string; path: string; name: string; kind: string;
   relation: string; startLine: number; endLine: number; sourceHash: string | null };
@@ -44,6 +47,7 @@ const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 export class ServerManager implements vscode.Disposable {
   private port: number | undefined;
   private disposed = false;
+  private streams = new Set<http.ClientRequest>();
 
   constructor(
     private readonly output: vscode.OutputChannel,
@@ -74,6 +78,10 @@ export class ServerManager implements vscode.Disposable {
     return result.reply;
   }
 
+  async warmChat(): Promise<void> {
+    await this.request('POST', '/v1/chat/warm', undefined, 5000);
+  }
+
   async conversationIntent(message: string): Promise<{ handled: boolean; category: string | null; reply: string | null }> {
     return this.request('POST', '/v1/chat/intent', { message });
   }
@@ -90,6 +98,34 @@ export class ServerManager implements vscode.Disposable {
 
   async clearRepositoryCache(id: string): Promise<void> {
     await this.request('POST', `/repos/${encodeURIComponent(id)}/cache/clear`);
+  }
+
+  async memoryOverview(id: string): Promise<{ sessions: { id: string; summary: string }[]; repeatedQuestions: { question: string; count: number }[]; facts: { id: string; text: string; path: string; current: boolean }[] }> {
+    return this.request('GET', `/repos/${encodeURIComponent(id)}/memory`);
+  }
+
+  async addMemoryFact(id: string, text: string, filePath: string, sourceHash: string): Promise<void> {
+    await this.request('POST', `/repos/${encodeURIComponent(id)}/memory/facts`, { text, path: filePath, sourceHash });
+  }
+
+  async deleteMemory(id: string, kind: 'sessions' | 'facts', identifier: string): Promise<void> {
+    await this.request('DELETE', `/repos/${encodeURIComponent(id)}/memory/${kind}/${encodeURIComponent(identifier)}`);
+  }
+
+  async clearMemory(id: string): Promise<void> {
+    await this.request('DELETE', `/repos/${encodeURIComponent(id)}/memory`);
+  }
+
+  async preferences(): Promise<{ preferences: { id: number; text: string }[] }> {
+    return this.request('GET', '/memory/preferences');
+  }
+
+  async addPreference(text: string): Promise<void> {
+    await this.request('POST', '/memory/preferences', { text });
+  }
+
+  async deletePreference(id: number): Promise<void> {
+    await this.request('DELETE', `/memory/preferences/${id}`);
   }
 
   async refreshRepository(id: string): Promise<string> {
@@ -112,13 +148,94 @@ export class ServerManager implements vscode.Disposable {
     return this.request('POST', '/search/code', { repoId, query, limit: 5 });
   }
 
-  async ask(repoId: string, query: string): Promise<SearchResult> {
-    return this.request('POST', '/ask', { repoId, query, limit: 5 });
+  async ask(repoId: string, query: string, sessionId?: string): Promise<SearchResult> {
+    return this.request('POST', '/ask', { repoId, query, limit: 5, ...(sessionId ? { sessionId } : {}) }, 180000);
   }
 
-  async hybridQuery(query: HybridQueryInput, allowGeneration: boolean, previousAnswerToken?: string): Promise<HybridReply> {
+  async askStream(repoId: string, query: string, sessionId: string | undefined,
+    progress: (event: AnswerProgress) => void, signal?: AbortSignal): Promise<SearchResult> {
+    await this.start();
+    if (signal?.aborted) throw new Error('Answer cancelled.');
+    const body = JSON.stringify({ repoId, query, limit: 5, ...(sessionId ? { sessionId } : {}) });
+    const started = Date.now();
+    return new Promise<SearchResult>((resolve, reject) => {
+      let settled = false;
+      const finish = (error?: Error, result?: SearchResult) => {
+        if (settled) return;
+        settled = true;
+        this.streams.delete(request);
+        signal?.removeEventListener('abort', abort);
+        if (error) reject(error);
+        else if (result) {
+          if (result.diagnostics) result.diagnostics.timingsMs.extensionRoundTrip = Date.now() - started;
+          resolve(result);
+        }
+      };
+      const request = http.request({ hostname: '127.0.0.1', port: this.port, path: '/ask/stream', method: 'POST', agent: false,
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+          'x-codemind-session': this.readToken() } }, response => {
+        let pending = '', received = 0, final: SearchResult | undefined;
+        const ok = response.statusCode === 200;
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
+          if (settled) return;
+          received += Buffer.byteLength(chunk);
+          if (received > MAX_RESPONSE_BYTES) { request.destroy(new Error('Local server response was too large.')); return; }
+          pending += chunk;
+          if (!ok) return;
+          try {
+            let newline: number;
+            while ((newline = pending.indexOf('\n')) >= 0) {
+              const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
+              if (!line.trim()) continue;
+              const event = JSON.parse(line);
+              if (final) throw new Error('Unexpected data after final answer.');
+              if (event.type === 'final' && event.response && Array.isArray(event.response.results)) final = event.response;
+              else if (event.type === 'error') throw new Error(typeof event.message === 'string' ? event.message : 'Answer failed.');
+              else if (event.type === 'stage' && typeof event.stage === 'string') progress(event);
+              else if (event.type === 'verified_evidence' && Array.isArray(event.sources) && event.sources.every((s: { path?: unknown; startLine?: unknown; endLine?: unknown }) =>
+                typeof s.path === 'string' && Number.isInteger(s.startLine) && Number.isInteger(s.endLine))) progress(event);
+              else throw new Error('Invalid answer progress event.');
+            }
+          } catch (error) {
+            const failure = error instanceof Error ? error : new Error('Invalid answer stream.');
+            finish(failure);
+            request.destroy();
+          }
+        });
+        response.on('error', error => finish(error));
+        response.on('close', () => { if (!response.complete) finish(new Error('Local server closed the connection early.')); });
+        response.on('end', () => {
+          if (settled) return;
+          if (response.statusCode === 404) {
+            // Old engines do not have this route; a 404 never started generation.
+            finish(new Error('Answer streaming is unavailable. Restart the CodeMind engine.'));
+            return;
+          }
+          if (!ok) {
+            try { const value = JSON.parse(pending); finish(new Error(value.error || value.detail || 'Answer request failed.')); }
+            catch { finish(new Error('Answer request failed.')); }
+          } else if (pending.trim() || !final) finish(new Error('Local server returned an incomplete answer stream.'));
+          else finish(undefined, final);
+        });
+      });
+      const abort = () => request.destroy(new Error('Answer cancelled.'));
+      this.streams.add(request);
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
+      request.on('error', error => finish(error));
+      request.setTimeout(180000, () => request.destroy(new Error('Local server did not respond.')));
+      request.end(body);
+    });
+  }
+
+  async closeChat(repoId: string, sessionId: string): Promise<void> {
+    await this.request('DELETE', `/repos/${encodeURIComponent(repoId)}/chat/${encodeURIComponent(sessionId)}`);
+  }
+
+  async hybridQuery(query: HybridQueryInput, allowGeneration: boolean, previousAnswerToken?: string, sessionId?: string): Promise<HybridReply> {
     return this.request('POST', '/v1/hybrid/query', { query, allow_generation: allowGeneration,
-      ...(previousAnswerToken ? { previous_answer_token: previousAnswerToken } : {}) });
+      ...(previousAnswerToken ? { previous_answer_token: previousAnswerToken } : {}), ...(sessionId ? { session_id: sessionId } : {}) });
   }
 
   async hybridReadiness(repoId: string): Promise<{ enabled: boolean; snapshot_ready: boolean; legacy_available: boolean }> {
@@ -162,7 +279,7 @@ export class ServerManager implements vscode.Disposable {
     return this.request('POST', '/docs/sync', { repoId, mode }, 600000);
   }
 
-  private async request<T>(method: 'GET' | 'POST', requestPath: string, payload?: unknown,
+  private async request<T>(method: 'GET' | 'POST' | 'DELETE', requestPath: string, payload?: unknown,
     timeoutMs = 90000, allowNull = false): Promise<T> {
     await this.start();
     if (!this.port) throw new Error('Local server is unavailable.');
@@ -218,6 +335,8 @@ export class ServerManager implements vscode.Disposable {
 
   dispose(): void {
     this.disposed = true;
+    for (const request of this.streams) request.destroy(new Error('CodeMind is shutting down.'));
+    this.streams.clear();
     this.port = undefined;
   }
 }

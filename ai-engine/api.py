@@ -14,6 +14,7 @@ Security model:
   - The server binds 127.0.0.1 only.
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -34,8 +35,10 @@ from typing import Any, Literal
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from answer_runtime import AnswerCancelled, AnswerRun, checkpoint, current_run, timed
 from pydantic import BaseModel, Field, field_validator
+import config
 from qdrant_client.models import Filter, FieldCondition, MatchValue, MatchAny
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -51,9 +54,9 @@ from config import (
     get_qdrant_client,
     make_repo_id,
 )
-from indexer import index_directory
+from indexer import index_directory, _redact_secrets
 from lexical_search import search_exact_code
-from answers import answer_question
+from answers import answer_question, failure_question, rank_failure_evidence
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from knowledge_base.graph import KnowledgeGraph, build_graph
@@ -62,6 +65,8 @@ from knowledge_base.identity import relative_path as normalized_relative_path
 from knowledge_base.semantic import keyword_search, matches_filters
 from knowledge_base.retrieval import HybridRetriever, plan_query
 from knowledge_base.synchronization import SnapshotStore, SyncManager
+from knowledge_base.conversation_memory import ConversationMemory, ChatWindow
+from knowledge_base.personal_preferences import PersonalPreferences
 from query_system.query_understanding import classify_conversational_intent
 from documentation import DocumentationError, DocumentationService
 
@@ -338,6 +343,7 @@ class SearchRequest(BaseModel):
     limit: int = Field(default=5, ge=1, le=25)
     filters: SearchFilters = Field(default_factory=SearchFilters)
     retrieval: Literal['auto','hybrid','semantic','keyword'] = 'auto'
+    sessionId: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
 
     @field_validator('query')
     @classmethod
@@ -349,6 +355,87 @@ class SearchRequest(BaseModel):
 class DocsSyncRequest(BaseModel):
     repoId: str = Field(pattern=r"^[a-f0-9]{24}$")
     mode: Literal['baseline', 'incremental'] = 'incremental'
+
+
+class MemoryFactRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+    path: str = Field(min_length=1, max_length=1000)
+    sourceHash: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
+class PreferenceRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=300)
+
+
+@app.get('/memory/preferences')
+def memory_preferences():
+    return {'preferences': PersonalPreferences(config.DEFAULT_DATA_DIR).list()}
+
+
+@app.post('/memory/preferences')
+def memory_add_preference(req: PreferenceRequest):
+    PersonalPreferences(config.DEFAULT_DATA_DIR).add(req.text)
+    return {'saved': True}
+
+
+@app.delete('/memory/preferences/{identifier}')
+def memory_delete_preference(identifier: int):
+    PersonalPreferences(config.DEFAULT_DATA_DIR).delete(identifier)
+    return {'deleted': True}
+
+
+def _memory(repo_id):
+    entry = _REGISTERED_REPOS.get(repo_id)
+    if entry is None:
+        raise HTTPException(404, 'Repository is not registered.')
+    try:
+        return ConversationMemory(entry['rootPath'], repo_id)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, 'Repository memory is unavailable.') from exc
+
+
+@app.get('/repos/{repo_id}/memory')
+def memory_overview(repo_id: str):
+    return _memory(repo_id).overview()
+
+
+@app.post('/repos/{repo_id}/memory/facts')
+def memory_add_fact(repo_id: str, req: MemoryFactRequest):
+    try:
+        return {'id': _memory(repo_id).put_fact(req.text, req.path, req.sourceHash)}
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.delete('/repos/{repo_id}/memory/{kind}/{identifier}')
+def memory_delete(repo_id: str, kind: str, identifier: str):
+    try:
+        _memory(repo_id).delete(kind, identifier)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {'deleted': True}
+
+
+@app.delete('/repos/{repo_id}/memory')
+def memory_clear(repo_id: str):
+    _memory(repo_id).clear()
+    return {'cleared': True}
+
+
+@app.delete('/repos/{repo_id}/chat/{session_id}')
+def close_chat(repo_id: str, session_id: str):
+    if not re.fullmatch(r'[a-f0-9]{32}', session_id):
+        raise HTTPException(400, 'Invalid chat session.')
+    _memory(repo_id)  # Validate the selected repository before clearing its state.
+    ChatWindow.close(repo_id, session_id)
+    return {'closed': True}
+
+
+def _resolved_followup_query(question: str, target: dict) -> str:
+    """Give retrieval an explicit, source-scoped operand instead of a pronoun."""
+    name, path = target['name'], target['path']
+    resolved = re.sub(r'\b(?:it|its|their|them|that|this)\b', f'`{name}`', question, count=1, flags=re.I)
+    return f'{resolved} in {path}'[:2000]
 
 
 # ─────────────────────────────────────────────────────────────
@@ -367,6 +454,13 @@ def chat_intent(req: ChatIntentRequest):
     reply = classify_conversational_intent(req.message)
     return {"handled": reply is not None, "category": reply.category if reply else None,
             "reply": reply.text if reply else None}
+
+
+@app.post('/v1/chat/warm')
+def warm_chat():
+    from query_system.local_model_policy import schedule_warmup
+    schedule_warmup()
+    return {'scheduled': True}
 
 
 # ── Repository registration & indexing lifecycle ─────────────
@@ -631,14 +725,15 @@ def _retrieve_pinned(req,view):
         view.update(fresh=False,error='Waiting for the first consistent knowledge snapshot.')
     data_dir = str(view['data_dir'])
     collection = view['manifest']['collection'] if view['manifest'] else COLLECTION_NAME
-    def channel(fn):
+    def channel(fn, name):
         def call(query,filters,limit):
             request = req.model_copy(update={'query':query,'filters':SearchFilters(**filters),'limit':limit})
-            return fn(request,data_dir=data_dir,collection=collection) if view['managed'] else fn(request)
+            with timed('channel_' + name):
+                return fn(request,data_dir=data_dir,collection=collection) if view['managed'] else fn(request)
         return call
     retriever = HybridRetriever(entry['rootPath'],req.repoId,data_dir,indexed_ready=view['fresh'],
         exact_search=lambda query,filters,limit: search_exact_code(entry['rootPath'],req.repoId,query,limit,filters=filters),
-        keyword_search=channel(_keyword_search),semantic_search=channel(_semantic_search))
+        keyword_search=channel(_keyword_search, 'keyword'),semantic_search=channel(_semantic_search, 'semantic'))
     result = retriever.retrieve(req.query,filters=req.filters.model_dump(),limit=req.limit,retrieval=req.retrieval)
     if view['fresh']: result['results'] = _enrich_graph(req,result['results'],data_dir)
     if view['manifest'] and not SnapshotStore(entry['rootPath'],req.repoId,DEFAULT_DATA_DIR).matches(view['snapshotId']):
@@ -793,23 +888,172 @@ def _keyword_search(req, *, data_dir=None, collection=None):
 
 @app.post("/ask")
 def ask(req: SearchRequest):
+    return _answer_response(req, AnswerRun())
+
+
+def _answer_response(req, run):
+    with run.scope():
+        result = _ask(req)
+        checkpoint()
+        result['diagnostics'] = run.diagnostics()
+        return result
+
+
+_ANSWER_STREAM_SLOTS = threading.BoundedSemaphore(2)
+
+
+@app.post('/ask/stream')
+async def ask_stream(req: SearchRequest, request: Request):
+    # Validate before starting the stream, preserving normal HTTP errors.
+    if classify_conversational_intent(req.query) is None and req.repoId not in _REGISTERED_REPOS:
+        raise HTTPException(404, 'Repository is not registered.')
+    if not _ANSWER_STREAM_SLOTS.acquire(blocking=False):
+        raise HTTPException(429, 'Answer capacity is busy. Try again shortly.')
+    loop = asyncio.get_running_loop()
+    events = asyncio.Queue(maxsize=32)
+    run = AnswerRun()
+
+    def send(event):
+        def deliver():
+            if not run.cancelled.is_set() and not events.full():
+                events.put_nowait(event)
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(deliver)
+    run.emit = send
+
+    def work():
+        try:
+            result = _answer_response(req, run)
+            send({'type': 'final', 'response': result})
+        except AnswerCancelled:
+            pass
+        except Exception as exc:
+            logger.exception('Streamed answer failed')
+            send({'type': 'error', 'message': exc.detail if isinstance(exc, HTTPException)
+                  else 'Answer could not be completed. Please try again.'})
+        finally:
+            _ANSWER_STREAM_SLOTS.release()
+
+    async def body():
+        worker = asyncio.create_task(asyncio.to_thread(work))
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(events.get(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    if worker.done() and events.empty():
+                        break
+                    continue
+                yield json.dumps(event) + '\n'
+                if event['type'] in ('final', 'error'):
+                    break
+        finally:
+            run.cancelled.set()
+            # A Python thread cannot be killed while waiting for HTTP headers.
+            # It retains its capacity slot until the bounded model call returns;
+            # checkpoints prevent further generation/session publication.
+            worker.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+    return StreamingResponse(body(), media_type='application/x-ndjson',
+                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
+
+def _ask(req):
+    run = current_run()
+    if run:
+        run.event('stage', stage='retrieving')
     static = classify_conversational_intent(req.query)
     if static is not None:
         return {'mode':'static','results':[],'citations':[],'warning':None,'status':'success',
                 'answer':static.text,'answerMode':'static','staticCategory':static.category}
-    retrieval = search_code(req)
+    memory = _memory(req.repoId)
+    session_id = ChatWindow.open(req.repoId, req.sessionId)
     root = _REGISTERED_REPOS[req.repoId]['rootPath']
-    result = answer_question(root,req.query,retrieval)
+    active = SnapshotStore(root, req.repoId, DEFAULT_DATA_DIR).active() or {}
+    followup = bool(re.search(r'\b(?:it|its|their|them|that|this|earlier|previous|above)\b', req.query, re.I))
+    if run:
+        run.cache_allowed = not followup
+    context = ChatWindow.context(req.repoId, session_id, root, active.get('id')) if followup else {'status': 'not_needed', 'topics': '', 'turn': None}
+    deictic = bool(re.search(r'\b(?:it|its|their|them|that|this)\b', req.query, re.I))
+    if deictic and (context['status'] == 'stale' or context['turn'] and context['turn']['target'] is None):
+        return {'mode': 'clarification', 'results': [], 'citations': [], 'warning': None,
+                'status': 'ambiguous', 'answerMode': 'evidence',
+                'answer': 'Which function or file do you mean? Name it so I can check current repository evidence.',
+                'sessionId': session_id, 'contextStatus': context['status'] if context['status'] == 'stale' else 'ambiguous'}
+    retrieval_query = req.query
+    if context['turn'] and context['turn']['target']:
+        target = context['turn']['target']
+        retrieval_query = _resolved_followup_query(req.query, target)
+    elif followup and context['turn']:
+        retrieval_query = f'{req.query} (regarding: {context["turn"]["question"][:300]})'[:2000]
+    # Recover the common missing-space form "what doesgraph.py do" before
+    # file routing; the original question remains intact in chat history.
+    retrieval_query = re.sub(r'\b(what\s+does)(?=[A-Za-z_]\w*\.py\b)', r'\1 ', retrieval_query, flags=re.I)
+    failure = failure_question(req.query)
+    with timed('retrieval'):
+        retrieval = search_code(req.model_copy(update={'query': retrieval_query,
+            'limit': min(20, req.limit * 4) if failure else req.limit}))
+    checkpoint()
+    # The verified relationship graph covers checker-bound JS/TS calls. For a
+    # source-scoped Python follow-up, retrieve the exact definition instead of
+    # treating absent graph edges as evidence that the function makes no calls.
+    if (not retrieval.get('results') and context['turn'] and context['turn']['target']
+            and context['turn']['target']['path'].endswith('.py')
+            and retrieval.get('intent') == 'callees'):
+        target = context['turn']['target']
+        definition = search_code(req.model_copy(update={
+            'query': f"Where is `{target['name']}` defined? in {target['path']}", 'limit': 5}))
+        matches = [row for row in definition.get('results', [])
+                   if row.get('name') == target['name'] and row.get('path') == target['path']]
+        if len(matches) == 1:
+            retrieval = {**definition, 'results': matches, 'mode': 'source-calls',
+                         'intent': 'callees', 'warning': None}
+    if failure:
+        retrieval['results'] = rank_failure_evidence(root, retrieval['results'], req.limit)
+    topics = context['topics'][:900]
+    try:
+        terms = {term.casefold() for term in re.findall(r'[A-Za-z_][A-Za-z_0-9]{3,}', req.query)}
+        matching = [row for row in memory.facts() if row['current'] and
+                    terms.intersection(re.findall(r'[A-Za-z_][A-Za-z_0-9]{3,}', row['text'].casefold() + ' ' + row['path'].casefold()))]
+        if matching:
+            topics += ' | Source-linked notes (check against evidence): ' + ' | '.join(
+                f"{row['text']} [{row['path']}]" for row in matching[:2])[:300]
+    except (ValueError, OSError, sqlite3.Error):
+        pass
+    try:
+        preferences = '; '.join(row['text'] for row in PersonalPreferences(config.DEFAULT_DATA_DIR).list())[:300]
+    except (ValueError, OSError, sqlite3.Error):
+        preferences = ''
+    with timed('answer'):
+        result = answer_question(root,req.query,retrieval, topics, preferences) if topics or preferences else answer_question(root,req.query,retrieval)
+    checkpoint()
     if retrieval.get('knowledgeSourceHash'):
         from knowledge_base.synchronization import observe_sources
-        try: current = observe_sources(root)['digest']==retrieval['knowledgeSourceHash']
+        try:
+            with timed('repository_freshness'):
+                current = observe_sources(root)['digest']==retrieval['knowledgeSourceHash']
         except (OSError,ValueError): current = False
     else: current = True
     if not current:
+        result.pop('answerSupport', None)
+        result.pop('answerValidation', None)
         result.update(results=[],citations=[],status='not_found',answerMode='evidence',
             answer='Saved repository files changed during this answer. Synchronization is updating the index; ask again after it completes.',
             warning='Answer discarded because its knowledge snapshot is stale.')
         result['synchronization']['fresh'] = False
+    checkpoint()
+    result['sessionId'] = session_id
+    result['contextStatus'] = context['status']
+    if result.get('status') not in ('stale_index', 'error') and result.get('answer') and result.get('results'):
+        unique = {(row.get('name'), row.get('path')) for row in result['results'] if row.get('name') and row.get('path')}
+        target = context['turn']['target'] if deictic and context['turn'] and context['turn']['target'] else None
+        if target is None and len(unique) == 1:
+            name, path = next(iter(unique))
+            target = {'name': name, 'path': path}
+        ChatWindow.record(req.repoId, session_id, question=req.query, answer=result['answer'], redact=_redact_secrets,
+                          snapshot_id=retrieval.get('knowledgeSnapshotId'), sources=result.get('citations', []),
+                          target=target)
     return result
 
 

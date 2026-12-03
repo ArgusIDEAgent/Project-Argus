@@ -140,3 +140,22 @@ The path from this MVP to the full vision is laid out in four phases below:
 2. **Advanced Code Understanding** — AST parsing + a knowledge graph for call/dependency analysis
 3. **External Integrations** — Git history and Jira bug-history linkage
 4. **Developer Experience** — a backend API and a native VS Code extension
+
+
+
+
+
+
+
+
+
+
+Where is register_repo defined?
+
+
+
+What does it call?
+
+
+
+Why might it fail?Why might it fail?

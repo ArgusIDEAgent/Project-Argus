@@ -185,6 +185,50 @@ test('backend transport reports malformed JSON primitives errors disconnects and
   }
 });
 
+test('answer streaming parses split UTF-8 events, requires final, reports errors and cancels', async () => {
+  let mode = 'ok';
+  const listener = http.createServer((req, res) => {
+    assert.equal(req.headers['x-codemind-session'], 'fake-stream-token');
+    req.resume();
+    if (mode === 'wait') return;
+    res.writeHead(mode === 'busy' ? 429 : 200, { 'content-type': 'application/x-ndjson' });
+    if (mode === 'busy') { res.end('{"detail":"Answer capacity is busy."}'); return; }
+    res.write('{"type":"stage","stage":"retrieving"}\n');
+    if (mode === 'missing') { res.end(); return; }
+    if (mode === 'bad') { res.end('{bad}\n'); return; }
+    if (mode === 'error') { res.end('{"type":"error","message":"Safe failure"}\n'); return; }
+    const payload = Buffer.from(JSON.stringify({ type: 'verified_evidence', sources: [{ path: 'café.py', startLine: 1, endLine: 4 }] }) + '\n'
+      + JSON.stringify({ type: 'final', response: { results: [], mode: 'test', warning: null, answer: 'Validated.' } }) + '\n');
+    const split = payload.indexOf(Buffer.from('é')) + 1;
+    res.write(payload.subarray(0, split));
+    setImmediate(() => res.end(payload.subarray(split)));
+  });
+  await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
+  const oldPort = process.env.CODEMIND_PORT, oldToken = process.env.CODEMIND_SESSION_TOKEN;
+  process.env.CODEMIND_PORT = String(listener.address().port); process.env.CODEMIND_SESSION_TOKEN = 'fake-stream-token';
+  const server = new ServerManager({ appendLine() {} });
+  try {
+    const events = [];
+    const result = await server.askStream('repo', 'How?', undefined, event => events.push(event));
+    assert.equal(result.answer, 'Validated.');
+    assert.equal(events[1].sources[0].path, 'café.py');
+    for (const [value, error] of [['missing', /incomplete/], ['bad', /JSON|Unexpected|property/i], ['error', /Safe failure/], ['busy', /capacity/]]) {
+      mode = value;
+      await assert.rejects(server.askStream('repo', 'How?', undefined, () => {}), error);
+    }
+    mode = 'wait';
+    const controller = new AbortController();
+    const pending = server.askStream('repo', 'How?', undefined, () => {}, controller.signal);
+    setImmediate(() => controller.abort());
+    await assert.rejects(pending, /cancelled/);
+    await assert.rejects(server.askStream('repo', 'How?', undefined, () => {}, controller.signal), /cancelled/);
+  } finally {
+    server.dispose(); listener.closeAllConnections(); await new Promise(resolve => listener.close(resolve));
+    if (oldPort === undefined) delete process.env.CODEMIND_PORT; else process.env.CODEMIND_PORT = oldPort;
+    if (oldToken === undefined) delete process.env.CODEMIND_SESSION_TOKEN; else process.env.CODEMIND_SESSION_TOKEN = oldToken;
+  }
+});
+
 test('Electron runner refuses a missing local runtime before any download request', async () => {
   let calls = 0; const diagnostics = [];
   const context = { require(name) {

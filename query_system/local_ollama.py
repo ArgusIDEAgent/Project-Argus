@@ -9,6 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 from query_system.generation_contracts import ModelAnswer
+from query_system.local_model_policy import GENERATION_LOCK, selected_model, runtime_options
 
 LOCAL_CHAT_URL = "http://127.0.0.1:11434/api/chat"
 
@@ -33,7 +34,10 @@ class LocalOllama:
         self.opener = build_opener(ProxyHandler({}), _NoRedirect())
 
     def generate(self, context, budget, deadline):
-        model = self.answers.os.environ.get("CODEMIND_LOCAL_MODEL", "llama3:latest")
+        try:
+            model = selected_model()
+        except ValueError as error:
+            raise LocalModelFailure('unapproved_model', 'blocked') from error
         if not model:
             raise LocalModelFailure("model_disabled", "disabled")
         # A local service must not be asked to use an explicitly cloud-tagged model.
@@ -80,10 +84,16 @@ class LocalOllama:
             section["title"]["enum"] = ["explanation", "possible_causes", "comparison", "limitations"]
             section["claims"]["maxItems"] = min(budget.max_claims, max(1, len(context.core_ready)))
         payload = {"model": model, "stream": False, "format": schema,
+                   **runtime_options(model),
                    "messages": context.messages,
                    "options": {"temperature": 0, "num_predict": budget.num_predict, "num_ctx": budget.num_ctx}}
         request = self.answers.Request(LOCAL_CHAT_URL, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+        if not GENERATION_LOCK.acquire(timeout=max(0, deadline-monotonic())):
+            raise LocalModelFailure('deadline', 'timeout')
         try:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise LocalModelFailure('deadline', 'timeout')
             with self.opener.open(request, timeout=remaining) as reply:
                 if reply.geturl() != LOCAL_CHAT_URL:
                     raise LocalModelFailure("unexpected_response_url", "error")
@@ -132,3 +142,5 @@ class LocalOllama:
             raise LocalModelFailure("http_protocol_error", "invalid_output") from error
         except (ValueError, KeyError, TypeError) as error:
             raise LocalModelFailure("malformed_response", "invalid_output") from error
+        finally:
+            GENERATION_LOCK.release()

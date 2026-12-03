@@ -27,6 +27,26 @@ class RuntimeHybridTests(unittest.TestCase):
             query = executor.understand(self.owner.request("Where is login defined?"))
             return EvidenceAggregator.from_executor(executor).aggregate(asyncio.run(executor.execute(executor.plan(query))))
 
+    def test_default_ask_multiturn_uses_graph_and_refuses_unproven_failure_cause(self):
+        repo = self.owner.repo
+        headers = self.api.headers
+        with patch.dict('os.environ', {'CODEMIND_LOCAL_MODEL': ''}):
+            first = self.api.http.post('/ask', json={'repoId': repo, 'query': 'Where is login defined?'}, headers=headers).json()
+        self.assertEqual(first['status'], 'found')
+        self.assertEqual(first['answerMode'], 'verified-definition')
+        session = first['sessionId']
+        with patch('answers.urlopen', side_effect=AssertionError('Verified graph answers must not call the model')):
+            second = self.api.http.post('/ask', json={'repoId': repo, 'query': 'What does it call?', 'sessionId': session}, headers=headers).json()
+            third = self.api.http.post('/ask', json={'repoId': repo, 'query': 'Why might it fail?', 'sessionId': session}, headers=headers).json()
+        self.assertEqual(second['contextStatus'], 'used')
+        self.assertEqual(second['answerMode'], 'verified-graph')
+        self.assertIn('login calls validateToken.', second['answer'])
+        self.assertTrue(second['citations'])
+        self.assertEqual(third['contextStatus'], 'used')
+        self.assertEqual(third['answerMode'], 'evidence')
+        self.assertIn('do not establish a failure cause', third['answer'])
+        self.assertNotIn('returns an error', third['answer'])
+
     def test_compound_failure_blocks_only_dependents_and_keeps_independent_verified_results(self):
         def factory(name, *args):
             engine = self.owner.native_factory(name, *args)

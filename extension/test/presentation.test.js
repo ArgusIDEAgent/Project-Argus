@@ -172,6 +172,13 @@ test('actual chat webview forwards only opaque hybrid actions, disables them on 
   vm.runInNewContext(script, { acquireVsCodeApi: () => ({ postMessage: value => posts.push(value) }), document,
     window: { addEventListener(_, callback) { receive = callback; } }, clearTimeout() {}, setTimeout() {} });
   const answer = element(); answer.dataset.answerKey = 'opaque-answer'; nodes.set('answer', answer);
+  receive({ data: { type: 'answerProgress', event: { type: 'stage', stage: 'retrieving' } } });
+  assert.match(nodes.get('answer-progress').textContent, /Checking repository/);
+  receive({ data: { type: 'answerProgress', event: { type: 'verified_evidence', sources: [{ path: '<script>.py', startLine: 1, endLine: 5 }] } } });
+  assert.match(nodes.get('answer-progress').textContent, /<script>.py:1-5/);
+  assert.equal(nodes.get('answer-progress').insertedHtml, undefined);
+  receive({ data: { type: 'requestDone' } });
+  assert.equal(nodes.get('answer-progress').textContent, '');
   const control = element(); control.dataset = { sourceKey: 'opaque-source' }; control.closest = () => answer;
   controls.push(control);
   const click = nodes.get('messages').listeners.click;

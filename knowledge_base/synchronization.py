@@ -308,7 +308,7 @@ class SnapshotStore:
                 if _incomplete_parsing({'graph': graph}):
                     raise RuntimeError('Source parsing is incomplete; the previous snapshot remains published')
                 result = index_directory(str(self.root),repo_id=self.repo_id,data_dir=str(staged),collection=new_collection,
-                    build_graph=False,full_reindex=full or bool(previous and not store_ready),on_progress=on_progress)
+                    build_graph=False,full_reindex=full or bool(previous and (not store_ready or not compatible(previous))),on_progress=on_progress)
                 if result['files_failed']: raise RuntimeError('Some files failed indexing')
                 if audit(database)['dangling_references']: raise RuntimeError('Dangling metadata references')
                 # Prune orphan vectors even if a legacy state file was missing.

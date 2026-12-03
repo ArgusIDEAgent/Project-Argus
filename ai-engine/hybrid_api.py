@@ -4,8 +4,10 @@ import asyncio
 from collections import OrderedDict
 import copy
 import os
+import re
 from pathlib import Path
 import secrets
+import sqlite3
 import threading
 from time import monotonic
 from types import SimpleNamespace
@@ -15,7 +17,9 @@ from fastapi import APIRouter, HTTPException
 import answers
 import config
 from knowledge_base.synchronization import SnapshotStore
-from query_system.contracts import QueryContext, SnapshotContext
+from knowledge_base.conversation_memory import ChatWindow
+from knowledge_base.personal_preferences import PersonalPreferences
+from query_system.contracts import EngineError, QueryContext, SnapshotContext
 from query_system.evidence_aggregation import EvidenceAggregator, FAILURES
 from query_system.executor import MultiEngineExecutor
 from query_system.hybrid_contracts import HybridPresentationRequest, HybridQueryRequest, HybridResponse, HybridSourceRequest
@@ -130,9 +134,25 @@ def create_hybrid_router(api):
         if static is not None:
             return HybridResponse(status="success", snapshot_id=None, presentation=None, static_response=static)
         store = store_for(req.query.repository_id)
+        session_id = ChatWindow.open(req.query.repository_id, req.session_id)
         if not slots.acquire(blocking=False): raise HTTPException(429, "Hybrid engine is busy; retry after current bounded requests finish.")
         try:
             conversation = None
+            memory_context = ""
+            preferences = ""
+            active = store.active() or {}
+            followup = bool(re.search(r'\b(?:it|its|their|them|that|this|earlier|previous|above)\b', req.query.question, re.I))
+            history = ChatWindow.context(req.query.repository_id, session_id, store.root, active.get('id')) if followup else {'status': 'not_needed', 'topics': '', 'turn': None}
+            if not req.query.active_file and re.search(r'\b(?:it|its|their|them|that|this)\b', req.query.question, re.I) and (
+                    history['status'] == 'stale' or history['turn'] and history['turn']['target'] is None):
+                return HybridResponse(status='ambiguous', snapshot_id=active.get('id'), presentation=None,
+                    session_id=session_id, context_status='stale' if history['status'] == 'stale' else 'ambiguous',
+                    error=EngineError(code='invalid_operation', message='Which function or file do you mean? Name it so I can check current repository evidence.'))
+            memory_context = history['topics'][:600]
+            try:
+                preferences = "; ".join(row['text'] for row in PersonalPreferences(config.DEFAULT_DATA_DIR).list())[:300]
+            except (ValueError, OSError, sqlite3.Error):
+                pass
             if req.previous_answer_token is not None:
                 previous = cache.get(req.previous_answer_token, req.query.repository_id, store.root)
                 indices = {index for row in previous.original.requirements for index in row.entity_indices}
@@ -145,8 +165,32 @@ def create_hybrid_router(api):
                 conversation = QueryContext(repository_id=previous.package.repository_id,
                     snapshot_id=previous.package.snapshot_id, previous_target=target,
                     previous_intents=previous.original.intents)
+            elif history['turn'] and history['turn']['target']:
+                from query_system.contracts import QueryEntity
+                try:
+                    target = QueryEntity.model_validate(history['turn']['target'], strict=True)
+                    conversation = QueryContext(repository_id=req.query.repository_id,
+                        snapshot_id=history['turn']['snapshot_id'], previous_target=target,
+                        previous_intents=history['turn']['intents'])
+                except (ValueError, TypeError):
+                    history['status'] = 'ambiguous'
             run = asyncio.run(run_hybrid(store, req, existing_api_channels(api, config.EMBEDDING_MODEL_NAME), answers,
-                                         conversation=conversation))
+                                         conversation=conversation, memory_context=memory_context, preferences=preferences))
+            run.response.session_id = session_id
+            run.response.context_status = history['status']
+            if run.original is not None and run.response.status not in ("stale_index", "error"):
+                indices = {index for row in run.original.requirements for index in row.entity_indices}
+                targets = [run.original.entities[index] for index in sorted(indices)]
+                unique = {target.entity_id for target in targets if target.resolution == 'resolved' and target.evidence is not None}
+                target = targets[0] if targets and len(unique) == 1 and all(
+                    item.resolution == 'resolved' and item.evidence is not None for item in targets) else None
+                refs = [dict(path=citation.source.file_path, sourceHash=citation.source.source_hash)
+                        for citation in run.package.citations.values()] if run.package else []
+                ChatWindow.record(req.query.repository_id, session_id, question=req.query.question,
+                    answer=' '.join(item.text for item in list(run.response.presentation.items.values())[:3]) if run.response.presentation else '',
+                    redact=answers._redact_secrets,
+                    snapshot_id=run.response.snapshot_id, sources=refs,
+                    target=target.model_dump(mode='json') if target else None, intents=run.original.intents)
             if run.package is not None and run.response.presentation is not None and run.response.status not in ("stale_index", "error"):
                 run.response.navigation_token = cache.put(req.query.repository_id, store.root, run)
                 if run.response.navigation_token is None:

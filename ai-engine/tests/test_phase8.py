@@ -133,7 +133,7 @@ with patch('indexer.get_qdrant_client',return_value=client), patch('indexer.get_
         self.assertTrue(response['results'])
         self.assertTrue(all('Potentially affected' in r['reason'] for r in response['results']))
 
-    def test_pipeline_upgrade_rebuilds_graph_even_with_unchanged_sources(self):
+    def test_pipeline_upgrade_rebuilds_graph_and_vectors_with_unchanged_sources(self):
         previous = self.store.active()
         legacy = dict(previous); legacy.pop('pipelineVersion')
         (self.store.path/'active_snapshot.json').write_text(json.dumps(legacy))
@@ -141,10 +141,12 @@ with patch('indexer.get_qdrant_client',return_value=client), patch('indexer.get_
         self.assertFalse(self.store.view()['fresh'])
         self.assertFalse(self.store.matches(previous['id']))
         self.assertEqual(self.search('who calls validateToken?')['results'], [])
-        with patch('indexer.embed_texts',side_effect=AssertionError('Graph-only upgrade must reuse vectors')):
-            published = self.publish()
+        with patch('indexer.index_directory', wraps=index_directory) as rebuild:
+            published = self.store.publish(client=self.client, collection=config.COLLECTION_NAME,
+                index_directory=rebuild, build_graph=build_graph)
+        self.assertTrue(rebuild.call_args.kwargs['full_reindex'])
         self.assertFalse(published['unchanged'])
-        self.assertEqual(published['chunks_embedded'], 0)
+        self.assertGreater(published['chunks_embedded'], 0)
         self.assertNotEqual(self.store.active()['id'], previous['id'])
         self.assertTrue(self.store.view()['fresh'])
         self.assertTrue(self.search('who calls validateToken?')['results'])

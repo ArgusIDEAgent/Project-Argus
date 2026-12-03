@@ -5,9 +5,13 @@ query planning, exact identity lookup, bounded structural traversal, rank fusion
 and a final independent provenance check, without owning or changing any index.
 """
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from contextlib import closing
 from dataclasses import asdict, dataclass
 import hashlib
+import os
+import threading
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
@@ -22,6 +26,8 @@ from knowledge_base.semantic import matches_filters
 RRF_K = 60
 MAX_CANDIDATES = 100
 MAX_GRAPH_DEPTH = 3
+_CHANNEL_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='retrieval')
+_CHANNEL_PAIR = threading.BoundedSemaphore(1)
 STOP_WORDS = frozenset('where what how why which who is are the a an of to in on for and or does do can i we it this that implemented implementation logic code function method file module explain describe tell me checked raised handled'.split())
 IDENTIFIER = r'(?:[^\W\d]|[$])[\w$]*(?:\.(?:[^\W\d]|[$])[\w$]*)*'
 PATH = r'[\w@./-]+\.(?:[cm]?[jt]sx?|py|md|markdown|json|ya?ml|toml|ini|c|cpp|h|java|go|rs|rb)'
@@ -472,14 +478,30 @@ class HybridRetriever:
             if plan.file or plan.intent=='definition':
                 return self._finish(plan,{},limit,mode='exact')
         rankings = {}
+        channels = {}
+        # Keep queued work bounded and propagate repository-local cache scope.
+        # Each channel owns its database connections and immutable request copy.
+        if (retrieval in ('auto', 'hybrid') and plan.keywords
+                and os.environ.get('CODEMIND_PARALLEL_RETRIEVAL', '1') != '0'
+                and _CHANNEL_PAIR.acquire(blocking=False)):
+            try:
+                keyword_future = _CHANNEL_POOL.submit(copy_context().run, self.keyword_search, plan.keywords, filters, budget)
+                semantic_future = _CHANNEL_POOL.submit(copy_context().run, self.semantic_search, plan.query, filters, budget)
+                # Drain both before returning/releasing the snapshot, even on failure.
+                try:
+                    channels['keyword'] = keyword_future.result()
+                finally:
+                    channels['semantic'] = semantic_future.result()
+            finally:
+                _CHANNEL_PAIR.release()
         if retrieval!='semantic' and plan.keywords:
-            keyword = self.keyword_search(plan.keywords,filters,budget)
+            keyword = channels['keyword'] if 'keyword' in channels else self.keyword_search(plan.keywords,filters,budget)
             rankings['keyword'] = keyword['results']
             if keyword.get('warning') and 'No keyword' not in keyword['warning']:
                 self.warnings.append(keyword['warning'])
         semantic = None
         if retrieval!='keyword':
-            semantic = self.semantic_search(plan.query,filters,budget)
+            semantic = channels['semantic'] if 'semantic' in channels else self.semantic_search(plan.query,filters,budget)
             rankings['semantic'] = semantic['results']
             if semantic.get('warning') and 'No sufficiently relevant' not in semantic['warning']:
                 self.warnings.append(semantic['warning'])
